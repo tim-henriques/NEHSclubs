@@ -92,14 +92,19 @@ def add_student_to_club_sheet(club_name: str, first_name: str, last_name: str, u
         
         # Try different variations of the sheet name
         possible_names = [
-            sheet_name,
-            club_name,
-            club_name.replace(" ", ""),  # Remove spaces
-            club_name.replace(" ", "_"),  # Replace spaces with underscores
-            club_name.title(),  # Title case
-            club_name.upper(),  # Upper case
-            club_name.lower()   # Lower case
+            club_name,                           # Exact match
+            f"'{club_name}'",                   # Quoted name
+            club_name.strip(),                  # Remove whitespace
+            club_name.replace(" ", ""),         # Remove spaces
+            club_name.replace(" ", "_"),        # Replace spaces with underscores
+            club_name.title(),                  # Title case
+            club_name.upper(),                  # Upper case
+            club_name.lower(),                  # Lower case
+            club_name.replace("THE ", ""),      # Remove "THE " prefix
+            club_name.replace("The ", ""),      # Remove "The " prefix
         ]
+        
+        logger.info(f"Attempting to write to sheet for club: '{club_name}'. Will try variations: {possible_names}")
         
         # Find the next empty row and append the data
         values = [[first_name, last_name, user_email]]
@@ -130,45 +135,27 @@ def add_student_to_club_sheet(club_name: str, first_name: str, last_name: str, u
                 continue
         
         if not success:
-            # If all variations failed, try to create a new sheet
-            logger.info(f"Attempting to create new sheet for {club_name}")
+            # If all variations failed, log the issue but don't try to create a new sheet
+            logger.error(f"Could not find any matching sheet for club '{club_name}'. Available variations tried: {possible_names}")
+            
+            # Try one more time with just the exact club name in quotes
             try:
-                # Create a new sheet/tab
-                requests = [{
-                    'addSheet': {
-                        'properties': {
-                            'title': club_name
-                        }
-                    }
-                }]
+                range_name = f"'{club_name}'!A:C"
+                body = {'values': values}
                 
-                service.spreadsheets().batchUpdate(
+                result = service.spreadsheets().values().append(
                     spreadsheetId=JOIN_SHEET_ID,
-                    body={'requests': requests}
-                ).execute()
-                
-                # Add headers first
-                header_values = [['First Name', 'Last Name', 'Email']]
-                service.spreadsheets().values().update(
-                    spreadsheetId=JOIN_SHEET_ID,
-                    range=f"{club_name}!A1:C1",
+                    range=range_name,
                     valueInputOption='RAW',
-                    body={'values': header_values}
+                    body=body
                 ).execute()
                 
-                # Then add the student data
-                service.spreadsheets().values().append(
-                    spreadsheetId=JOIN_SHEET_ID,
-                    range=f"{club_name}!A:C",
-                    valueInputOption='RAW',
-                    body={'values': values}
-                ).execute()
-                
-                logger.info(f"Created new sheet '{club_name}' and added {first_name} {last_name}")
+                logger.info(f"Successfully added {first_name} {last_name} to '{club_name}' sheet using quoted name")
                 success = True
                 
             except Exception as e:
-                logger.error(f"Failed to create new sheet for {club_name}: {e}")
+                logger.error(f"Final attempt failed for '{club_name}': {e}")
+                # Don't try to create new sheets anymore
         
         return success
         
