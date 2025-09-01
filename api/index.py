@@ -33,6 +33,10 @@ class JoinClubRequest(BaseModel):
     last_name: str
     club_name: str
 
+# Google Sheets configuration
+CLUBS_SHEET_ID = os.getenv('GOOGLE_SHEET_ID')  # Main clubs directory sheet
+JOIN_SHEET_ID = os.getenv('JOIN_SHEET_ID', '1R_nv0Q0EDzkEtZ2YnnYfmhxiVkTbQjSgVcbiIHbVUoM')  # Join registrations sheet
+
 def clean_json_string(json_str):
     """Clean and parse JSON string with multiple fallback methods"""
     if not json_str:
@@ -57,55 +61,119 @@ def clean_json_string(json_str):
         logger.error(f"JSON string: {json_str[:200]}...")
         return None
 
-def send_notification_email(leader_email: str, club_name: str, user_email: str, first_name: str, last_name: str):
-    """Send notification email to club leader"""
+def add_student_to_club_sheet(club_name: str, first_name: str, last_name: str, user_email: str):
+    """Add student registration to the specific club's tab in Google Sheets"""
     try:
-        # Email configuration - you'll need to set these environment variables
-        smtp_server = os.getenv('SMTP_SERVER', 'smtp.gmail.com')
-        smtp_port = int(os.getenv('SMTP_PORT', '587'))
-        sender_email = os.getenv('SENDER_EMAIL')
-        sender_password = os.getenv('SENDER_PASSWORD')
+        # Get environment variables
+        credentials_json = os.getenv('GOOGLE_CREDENTIALS_JSON')
         
-        if not all([sender_email, sender_password]):
-            logger.error("Email credentials not configured")
+        if not credentials_json:
+            logger.error("Google credentials not configured")
             return False
         
-        # Create message
-        msg = MIMEMultipart()
-        msg['From'] = sender_email
-        msg['To'] = leader_email
-        msg['Subject'] = f"{first_name} {last_name} wants to join {club_name}"
+        # Parse credentials
+        credentials_info = clean_json_string(credentials_json)
+        if not credentials_info:
+            logger.error("Failed to parse Google credentials")
+            return False
         
-        body = f"""
-Dear Club Leader,
-
-{first_name} {last_name} wants to join {club_name}!
-
-Student Details:
-- Name: {first_name} {last_name}
-- Email: {user_email}
-
-Please reach out to them to provide more information about your club and next steps for joining.
-
-Best regards,
-St. Francis High School Clubs Directory
-        """.strip()
+        # Create credentials with write permissions
+        credentials = service_account.Credentials.from_service_account_info(
+            credentials_info, 
+            scopes=['https://www.googleapis.com/auth/spreadsheets']
+        )
         
-        msg.attach(MIMEText(body, 'plain'))
+        # Build service
+        service = build('sheets', 'v4', credentials=credentials)
         
-        # Send email
-        server = smtplib.SMTP(smtp_server, smtp_port)
-        server.starttls()
-        server.login(sender_email, sender_password)
-        text = msg.as_string()
-        server.sendmail(sender_email, leader_email, text)
-        server.quit()
+        # Create the sheet name based on club name
+        # Convert club name to match the tab names (handle spaces, special chars)
+        sheet_name = club_name.replace(" ", " ")  # Keep spaces as is for now
         
-        logger.info(f"Notification sent to {leader_email} for {club_name}")
-        return True
+        # Try different variations of the sheet name
+        possible_names = [
+            sheet_name,
+            club_name,
+            club_name.replace(" ", ""),  # Remove spaces
+            club_name.replace(" ", "_"),  # Replace spaces with underscores
+            club_name.title(),  # Title case
+            club_name.upper(),  # Upper case
+            club_name.lower()   # Lower case
+        ]
+        
+        # Find the next empty row and append the data
+        values = [[first_name, last_name, user_email]]
+        
+        success = False
+        for name_variant in possible_names:
+            try:
+                # Try to append to this sheet name
+                range_name = f"{name_variant}!A:C"
+                
+                body = {
+                    'values': values
+                }
+                
+                result = service.spreadsheets().values().append(
+                    spreadsheetId=JOIN_SHEET_ID,
+                    range=range_name,
+                    valueInputOption='RAW',
+                    body=body
+                ).execute()
+                
+                logger.info(f"Successfully added {first_name} {last_name} to {name_variant} sheet")
+                success = True
+                break
+                
+            except Exception as e:
+                logger.warning(f"Failed to write to sheet '{name_variant}': {e}")
+                continue
+        
+        if not success:
+            # If all variations failed, try to create a new sheet
+            logger.info(f"Attempting to create new sheet for {club_name}")
+            try:
+                # Create a new sheet/tab
+                requests = [{
+                    'addSheet': {
+                        'properties': {
+                            'title': club_name
+                        }
+                    }
+                }]
+                
+                service.spreadsheets().batchUpdate(
+                    spreadsheetId=JOIN_SHEET_ID,
+                    body={'requests': requests}
+                ).execute()
+                
+                # Add headers first
+                header_values = [['First Name', 'Last Name', 'Email']]
+                service.spreadsheets().values().update(
+                    spreadsheetId=JOIN_SHEET_ID,
+                    range=f"{club_name}!A1:C1",
+                    valueInputOption='RAW',
+                    body={'values': header_values}
+                ).execute()
+                
+                # Then add the student data
+                service.spreadsheets().values().append(
+                    spreadsheetId=JOIN_SHEET_ID,
+                    range=f"{club_name}!A:C",
+                    valueInputOption='RAW',
+                    body={'values': values}
+                ).execute()
+                
+                logger.info(f"Created new sheet '{club_name}' and added {first_name} {last_name}")
+                success = True
+                
+            except Exception as e:
+                logger.error(f"Failed to create new sheet for {club_name}: {e}")
+        
+        return success
         
     except Exception as e:
-        logger.error(f"Failed to send email: {e}")
+        logger.error(f"Failed to add student to sheet: {e}")
         return False
 
 @app.get("/clubs")
@@ -131,7 +199,7 @@ async def get_clubs():
         
         logger.info(f"Credentials parsed successfully. Project: {credentials_info.get('project_id', 'unknown')}")
         
-        # Create credentials
+        # Create credentials with read permissions for clubs directory
         credentials = service_account.Credentials.from_service_account_info(
             credentials_info, 
             scopes=['https://www.googleapis.com/auth/spreadsheets.readonly']
@@ -206,22 +274,21 @@ async def join_club(request: JoinClubRequest):
         if not target_club.get('leader_email'):
             raise HTTPException(status_code=400, detail="Club leader email not configured")
         
-        # Send notification email
-        success = send_notification_email(
-            target_club['leader_email'], 
+        # Add student to the club's Google Sheet tab
+        success = add_student_to_club_sheet(
             target_club['name'], 
-            request.user_email,
             request.first_name,
-            request.last_name
+            request.last_name,
+            request.user_email
         )
         
         if success:
             return {
                 "success": True, 
-                "message": f"Your interest in {target_club['name']} has been sent to the club leader!"
+                "message": f"Successfully joined {target_club['name']}! Your information has been recorded."
             }
         else:
-            raise HTTPException(status_code=500, detail="Failed to send notification")
+            raise HTTPException(status_code=500, detail="Failed to record your registration")
             
     except HTTPException:
         raise
@@ -565,6 +632,25 @@ async def home():
             box-shadow: 0 2px 5px rgba(62, 39, 35, 0.4);
         }
         
+        .join-button:disabled {
+            background: linear-gradient(135deg, #4CAF50, #45a049);
+            cursor: not-allowed;
+            transform: none;
+        }
+        
+        .join-button.joined {
+            background: linear-gradient(135deg, #4CAF50, #45a049);
+            cursor: not-allowed;
+            transform: none;
+        }
+        
+        .join-button.joining {
+            background: linear-gradient(135deg, #6D4C41, #8D6E63);
+            opacity: 0.7;
+            cursor: wait;
+            transform: none;
+        }
+        
         .join-button svg {
             width: 18px;
             height: 18px;
@@ -662,7 +748,7 @@ async def home():
                     <div class="club-card">
                         <div class="club-name">${escapeHtml(club.name)}</div>
                         <div class="club-description">${escapeHtml(club.description)}</div>
-                        <button onclick="joinClub('${escapeHtml(club.name)}')" class="join-button">
+                        <button onclick="joinClub('${escapeHtml(club.name)}', this)" class="join-button">
                             Join Now
                             <svg fill="currentColor" viewBox="0 0 20 20">
                                 <path fill-rule="evenodd" d="M10.293 3.293a1 1 0 011.414 0l6 6a1 1 0 010 1.414l-6 6a1 1 0 01-1.414-1.414L14.586 11H3a1 1 0 110-2h11.586l-4.293-4.293a1 1 0 010-1.414z" clip-rule="evenodd"></path>
@@ -736,10 +822,15 @@ async def home():
         }
         
         // Club joining function
-        async function joinClub(clubName) {
+        async function joinClub(clubName, buttonElement) {
             const firstName = document.getElementById('firstName').value.trim();
             const lastName = document.getElementById('lastName').value.trim();
             const email = document.getElementById('userEmail').value.trim();
+            
+            // Check if button is already disabled (already joined)
+            if (buttonElement.disabled || buttonElement.classList.contains('joined')) {
+                return;
+            }
             
             // Validate all fields
             if (!firstName) {
@@ -769,8 +860,14 @@ async def home():
             // Save student info for future use
             saveStudentInfo();
             
+            // Disable button and show loading state
+            buttonElement.disabled = true;
+            buttonElement.classList.add('joining');
+            const originalText = buttonElement.innerHTML;
+            buttonElement.innerHTML = 'Joining...';
+            
             try {
-                showEmailStatus('Sending notification to club leader...', 'success');
+                showEmailStatus('Adding you to the club roster...', 'success');
                 
                 const response = await fetch('/join-club', {
                     method: 'POST',
@@ -788,13 +885,27 @@ async def home():
                 const result = await response.json();
                 
                 if (response.ok) {
+                    // Success animation
+                    buttonElement.classList.remove('joining');
+                    buttonElement.classList.add('joined');
+                    buttonElement.innerHTML = '✓ Joined!';
                     showEmailStatus(result.message, 'success');
+                    
+                    // Keep the button in "joined" state permanently
                 } else {
+                    // Reset button on error
+                    buttonElement.disabled = false;
+                    buttonElement.classList.remove('joining');
+                    buttonElement.innerHTML = originalText;
                     showEmailStatus(result.detail || 'Failed to join club', 'error');
                 }
                 
             } catch (error) {
                 console.error('Error joining club:', error);
+                // Reset button on error
+                buttonElement.disabled = false;
+                buttonElement.classList.remove('joining');
+                buttonElement.innerHTML = originalText;
                 showEmailStatus('Error joining club. Please try again.', 'error');
             }
         }
