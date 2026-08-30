@@ -10,6 +10,10 @@ import json
 import logging
 import time
 import threading
+import re
+import random
+import urllib.request
+import urllib.error
 import smtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
@@ -45,6 +49,20 @@ CLUBS_CACHE_TTL_SECONDS = 120
 _clubs_cache = {"data": None, "expires_at": 0.0}
 _clubs_lock = threading.Lock()
 
+# Remember join-sheet tab titles so each Join is one write, not many guesses.
+JOIN_TABS_CACHE_TTL_SECONDS = 300
+_join_tabs_cache = {"tabs": None, "expires_at": 0.0}
+_join_tabs_lock = threading.Lock()
+
+# Queue Joins in Redis, then write many rows per Sheets call.
+# 1500 signups / 15 min needs ~100/min. One-row writes cap out at ~60/min.
+JOIN_QUEUE_KEY = "sfhs:joins"
+JOIN_LOCK_KEY = "sfhs:join-lock"
+JOIN_FLUSH_AT_KEY = "sfhs:join-flushed-at"
+JOIN_FLUSH_INTERVAL_SECONDS = 8
+JOIN_FLUSH_MAX_ITEMS = 250
+JOIN_FLUSH_MAX_TABS = 8
+
 def clean_json_string(json_str):
     """Clean and parse JSON string with multiple fallback methods"""
     if not json_str:
@@ -69,107 +87,252 @@ def clean_json_string(json_str):
         logger.error(f"JSON string: {json_str[:200]}...")
         return None
 
+def normalize_club_key(name):
+    """Compare club titles ignoring &, THE, punctuation, and extra spaces."""
+    text = (name or "").lower().replace("&", " and ")
+    text = re.sub(r"[^a-z0-9]+", "", text)
+    if text.startswith("the"):
+        text = text[3:]
+    return text
+
+def get_sheets_service():
+    credentials_json = os.getenv('GOOGLE_CREDENTIALS_JSON')
+    if not credentials_json:
+        raise RuntimeError("Google credentials not configured")
+    credentials_info = clean_json_string(credentials_json)
+    if not credentials_info:
+        raise RuntimeError("Failed to parse Google credentials")
+    credentials = service_account.Credentials.from_service_account_info(
+        credentials_info,
+        scopes=['https://www.googleapis.com/auth/spreadsheets']
+    )
+    return build('sheets', 'v4', credentials=credentials)
+
+def load_join_tab_names(service):
+    """List join-spreadsheet tabs; cached so Joins do not list them every time."""
+    now = time.time()
+    cached = _join_tabs_cache["tabs"]
+    if cached is not None and now < _join_tabs_cache["expires_at"]:
+        return cached
+    with _join_tabs_lock:
+        now = time.time()
+        cached = _join_tabs_cache["tabs"]
+        if cached is not None and now < _join_tabs_cache["expires_at"]:
+            return cached
+        meta = service.spreadsheets().get(
+            spreadsheetId=JOIN_SHEET_ID,
+            fields="sheets.properties.title",
+        ).execute()
+        tabs = [sheet["properties"]["title"] for sheet in meta.get("sheets", [])]
+        _join_tabs_cache["tabs"] = tabs
+        _join_tabs_cache["expires_at"] = time.time() + JOIN_TABS_CACHE_TTL_SECONDS
+        logger.info(f"Loaded {len(tabs)} join-sheet tabs")
+        return tabs
+
+def resolve_join_tab(club_name, tab_names):
+    key = normalize_club_key(club_name)
+    for title in tab_names:
+        if normalize_club_key(title) == key:
+            return title
+    for title in tab_names:
+        tab_key = normalize_club_key(title)
+        if key and tab_key and (key in tab_key or tab_key in key):
+            return title
+    return None
+
+def append_join_rows(service, tab_name, rows):
+    """Append many signup rows in one Sheets request. Retries if Sheets is busy."""
+    if not rows:
+        return True
+    range_name = f"'{tab_name}'!A:C"
+    body = {"values": rows}
+    last_error = None
+    for attempt in range(4):
+        try:
+            service.spreadsheets().values().append(
+                spreadsheetId=JOIN_SHEET_ID,
+                range=range_name,
+                valueInputOption="RAW",
+                insertDataOption="INSERT_ROWS",
+                body=body,
+            ).execute()
+            return True
+        except HttpError as e:
+            last_error = e
+            status = getattr(e.resp, "status", None)
+            if status in (429, 500, 503) and attempt < 3:
+                time.sleep(0.4 * (2 ** attempt) + random.random() * 0.3)
+                continue
+            logger.warning(f"Append failed for '{tab_name}': {e}")
+            return False
+        except Exception as e:
+            last_error = e
+            logger.warning(f"Append failed for '{tab_name}': {e}")
+            return False
+    logger.error(f"Append exhausted retries for '{tab_name}': {last_error}")
+    return False
+
 def add_student_to_club_sheet(club_name: str, first_name: str, last_name: str, user_email: str):
     """Add student registration to the specific club's tab in Google Sheets"""
     try:
-        # Get environment variables
-        credentials_json = os.getenv('GOOGLE_CREDENTIALS_JSON')
-        
-        if not credentials_json:
-            logger.error("Google credentials not configured")
+        service = get_sheets_service()
+        tab_names = load_join_tab_names(service)
+        tab_name = resolve_join_tab(club_name, tab_names)
+        if not tab_name:
+            logger.error(f"No join-sheet tab matches club '{club_name}'. Tabs: {tab_names}")
             return False
-        
-        # Parse credentials
-        credentials_info = clean_json_string(credentials_json)
-        if not credentials_info:
-            logger.error("Failed to parse Google credentials")
-            return False
-        
-        # Create credentials with write permissions
-        credentials = service_account.Credentials.from_service_account_info(
-            credentials_info, 
-            scopes=['https://www.googleapis.com/auth/spreadsheets']
+        success = append_join_rows(
+            service, tab_name, [[first_name, last_name, user_email]]
         )
-        
-        # Build service
-        service = build('sheets', 'v4', credentials=credentials)
-        
-        # Create the sheet name based on club name
-        # Convert club name to match the tab names (handle spaces, special chars)
-        sheet_name = club_name.replace(" ", " ")  # Keep spaces as is for now
-        
-        # Try different variations of the sheet name
-        possible_names = [
-            club_name,                           # Exact match
-            f"'{club_name}'",                   # Quoted name
-            club_name.strip(),                  # Remove whitespace
-            club_name.replace(" ", ""),         # Remove spaces
-            club_name.replace(" ", "_"),        # Replace spaces with underscores
-            club_name.title(),                  # Title case
-            club_name.upper(),                  # Upper case
-            club_name.lower(),                  # Lower case
-            club_name.replace("THE ", ""),      # Remove "THE " prefix
-            club_name.replace("The ", ""),      # Remove "The " prefix
-        ]
-        
-        logger.info(f"Attempting to write to sheet for club: '{club_name}'. Will try variations: {possible_names}")
-        
-        # Find the next empty row and append the data
-        values = [[first_name, last_name, user_email]]
-        
-        success = False
-        for name_variant in possible_names:
-            try:
-                # Try to append to this sheet name
-                range_name = f"{name_variant}!A:C"
-                
-                body = {
-                    'values': values
-                }
-                
-                result = service.spreadsheets().values().append(
-                    spreadsheetId=JOIN_SHEET_ID,
-                    range=range_name,
-                    valueInputOption='RAW',
-                    body=body
-                ).execute()
-                
-                logger.info(f"Successfully added {first_name} {last_name} to {name_variant} sheet")
-                success = True
-                break
-                
-            except Exception as e:
-                logger.warning(f"Failed to write to sheet '{name_variant}': {e}")
-                continue
-        
-        if not success:
-            # If all variations failed, log the issue but don't try to create a new sheet
-            logger.error(f"Could not find any matching sheet for club '{club_name}'. Available variations tried: {possible_names}")
-            
-            # Try one more time with just the exact club name in quotes
-            try:
-                range_name = f"'{club_name}'!A:C"
-                body = {'values': values}
-                
-                result = service.spreadsheets().values().append(
-                    spreadsheetId=JOIN_SHEET_ID,
-                    range=range_name,
-                    valueInputOption='RAW',
-                    body=body
-                ).execute()
-                
-                logger.info(f"Successfully added {first_name} {last_name} to '{club_name}' sheet using quoted name")
-                success = True
-                
-            except Exception as e:
-                logger.error(f"Final attempt failed for '{club_name}': {e}")
-                # Don't try to create new sheets anymore
-        
+        if success:
+            logger.info(f"Successfully added {first_name} {last_name} to '{tab_name}'")
         return success
-        
     except Exception as e:
         logger.error(f"Failed to add student to sheet: {e}")
         return False
+
+def redis_enabled():
+    return bool(os.getenv("UPSTASH_REDIS_REST_URL") and os.getenv("UPSTASH_REDIS_REST_TOKEN"))
+
+def redis_call(commands):
+    """Run Upstash Redis REST pipeline commands. Returns result list, or None."""
+    if not redis_enabled():
+        return None
+    url = os.getenv("UPSTASH_REDIS_REST_URL").rstrip("/") + "/pipeline"
+    token = os.getenv("UPSTASH_REDIS_REST_TOKEN")
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(commands).encode(),
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            payload = json.loads(resp.read())
+        results = []
+        for item in payload:
+            if item.get("error"):
+                logger.warning(f"Redis command error: {item['error']}")
+                results.append(None)
+            else:
+                results.append(item.get("result"))
+        return results
+    except Exception as e:
+        logger.error(f"Redis pipeline failed: {e}")
+        return None
+
+def enqueue_join(club_name, first_name, last_name, user_email):
+    payload = json.dumps({
+        "club_name": club_name,
+        "first_name": first_name,
+        "last_name": last_name,
+        "user_email": user_email,
+    })
+    result = redis_call([
+        ["LPUSH", JOIN_QUEUE_KEY, payload],
+        ["LLEN", JOIN_QUEUE_KEY],
+    ])
+    return result is not None
+
+def flush_join_queue():
+    """Write queued signups to Sheets in batches so a fair can hit 1500 / 15 min."""
+    if not redis_enabled():
+        return {"flushed": False, "reason": "redis_not_configured"}
+
+    lock = redis_call([["SET", JOIN_LOCK_KEY, "1", "EX", "15", "NX"]])
+    if not lock or lock[0] is None:
+        return {"flushed": False, "reason": "lock_busy"}
+
+    try:
+        meta = redis_call([
+            ["GET", JOIN_FLUSH_AT_KEY],
+            ["LLEN", JOIN_QUEUE_KEY],
+        ])
+        if meta is None:
+            return {"flushed": False, "reason": "redis_error"}
+
+        last_flush = float(meta[0] or 0)
+        queue_len = int(meta[1] or 0)
+        now = time.time()
+        due = (now - last_flush) >= JOIN_FLUSH_INTERVAL_SECONDS or queue_len >= JOIN_FLUSH_MAX_ITEMS
+        if queue_len == 0 or not due:
+            return {"flushed": False, "reason": "not_due", "queued": queue_len}
+
+        popped = redis_call([
+            ["LRANGE", JOIN_QUEUE_KEY, 0, JOIN_FLUSH_MAX_ITEMS - 1],
+            ["LTRIM", JOIN_QUEUE_KEY, JOIN_FLUSH_MAX_ITEMS, -1],
+            ["SET", JOIN_FLUSH_AT_KEY, str(now)],
+        ])
+        if not popped or not popped[0]:
+            return {"flushed": False, "reason": "empty", "queued": 0}
+
+        items = []
+        for raw in popped[0]:
+            try:
+                items.append(json.loads(raw))
+            except Exception:
+                logger.warning(f"Skipping bad queue item: {raw}")
+
+        service = get_sheets_service()
+        tab_names = load_join_tab_names(service)
+        grouped = {}
+        unmatched = []
+        for item in items:
+            tab_name = resolve_join_tab(item.get("club_name", ""), tab_names)
+            if not tab_name:
+                unmatched.append(item)
+                continue
+            grouped.setdefault(tab_name, []).append([
+                item.get("first_name", ""),
+                item.get("last_name", ""),
+                item.get("user_email", ""),
+            ])
+
+        written = 0
+        leftover = []
+        for i, (tab_name, rows) in enumerate(grouped.items()):
+            if i >= JOIN_FLUSH_MAX_TABS:
+                leftover.extend(
+                    {
+                        "club_name": tab_name,
+                        "first_name": row[0],
+                        "last_name": row[1],
+                        "user_email": row[2],
+                    }
+                    for row in rows
+                )
+                continue
+            if append_join_rows(service, tab_name, rows):
+                written += len(rows)
+                logger.info(f"Flushed {len(rows)} signups to '{tab_name}'")
+            else:
+                leftover.extend(
+                    {
+                        "club_name": tab_name,
+                        "first_name": row[0],
+                        "last_name": row[1],
+                        "user_email": row[2],
+                    }
+                    for row in rows
+                )
+
+        leftover.extend(unmatched)
+        if leftover:
+            redis_call([
+                ["LPUSH", JOIN_QUEUE_KEY, *[json.dumps(item) for item in leftover]]
+            ])
+
+        return {
+            "flushed": True,
+            "written": written,
+            "requeued": len(leftover),
+            "queued_before": queue_len,
+        }
+    finally:
+        redis_call([["DEL", JOIN_LOCK_KEY]])
 
 def fetch_clubs_from_sheet():
     """Read the club directory from Google Sheets (uncached)."""
@@ -297,7 +460,21 @@ async def join_club(request: JoinClubRequest):
         if not target_club.get('leader_email'):
             raise HTTPException(status_code=400, detail="Club leader email not configured")
         
-        # Add student to the club's Google Sheet tab
+        if redis_enabled() and enqueue_join(
+            target_club['name'],
+            request.first_name,
+            request.last_name,
+            request.user_email,
+        ):
+            try:
+                flush_join_queue()
+            except Exception as e:
+                logger.warning(f"Join queued but flush deferred: {e}")
+            return {
+                "success": True,
+                "message": f"Successfully joined {target_club['name']}! Your information has been recorded."
+            }
+
         success = add_student_to_club_sheet(
             target_club['name'], 
             request.first_name,
@@ -332,8 +509,18 @@ async def debug_info():
         "credentials_preview": credentials_json[:100] + "..." if credentials_json else None,
         "has_sheet_id": bool(sheet_id),
         "sheet_id": sheet_id,
-        "sheet_id_length": len(sheet_id) if sheet_id else 0
+        "sheet_id_length": len(sheet_id) if sheet_id else 0,
+        "join_queue_enabled": redis_enabled(),
     }
+
+@app.post("/flush-joins")
+async def flush_joins():
+    """Flush queued signups to Google Sheets (safe to call repeatedly)."""
+    try:
+        return flush_join_queue()
+    except Exception as e:
+        logger.error(f"flush-joins failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/", response_class=HTMLResponse)
 async def home():
