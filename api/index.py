@@ -1,5 +1,5 @@
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from google.oauth2 import service_account
@@ -8,6 +8,8 @@ from googleapiclient.errors import HttpError
 import os
 import json
 import logging
+import time
+import threading
 import smtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
@@ -36,6 +38,12 @@ class JoinClubRequest(BaseModel):
 # Google Sheets configuration
 CLUBS_SHEET_ID = os.getenv('GOOGLE_SHEET_ID')  # Main clubs directory sheet
 JOIN_SHEET_ID = os.getenv('JOIN_SHEET_ID', '1R_nv0Q0EDzkEtZ2YnnYfmhxiVkTbQjSgVcbiIHbVUoM')  # Join registrations sheet
+
+# Serve the club list from memory for 2 minutes so a traffic spike does not
+# call Google Sheets once per student page load.
+CLUBS_CACHE_TTL_SECONDS = 120
+_clubs_cache = {"data": None, "expires_at": 0.0}
+_clubs_lock = threading.Lock()
 
 def clean_json_string(json_str):
     """Clean and parse JSON string with multiple fallback methods"""
@@ -163,80 +171,108 @@ def add_student_to_club_sheet(club_name: str, first_name: str, last_name: str, u
         logger.error(f"Failed to add student to sheet: {e}")
         return False
 
+def fetch_clubs_from_sheet():
+    """Read the club directory from Google Sheets (uncached)."""
+    credentials_json = os.getenv('GOOGLE_CREDENTIALS_JSON')
+    sheet_id = os.getenv('GOOGLE_SHEET_ID')
+    
+    logger.info(f"Sheet ID: {sheet_id}")
+    logger.info(f"Credentials present: {bool(credentials_json)}")
+    
+    if not credentials_json:
+        raise HTTPException(status_code=500, detail="GOOGLE_CREDENTIALS_JSON not found")
+    if not sheet_id:
+        raise HTTPException(status_code=500, detail="GOOGLE_SHEET_ID not found")
+    
+    credentials_info = clean_json_string(credentials_json)
+    if not credentials_info:
+        raise HTTPException(status_code=500, detail="Failed to parse Google credentials JSON")
+    
+    logger.info(f"Credentials parsed successfully. Project: {credentials_info.get('project_id', 'unknown')}")
+    
+    credentials = service_account.Credentials.from_service_account_info(
+        credentials_info, 
+        scopes=['https://www.googleapis.com/auth/spreadsheets.readonly']
+    )
+    
+    service = build('sheets', 'v4', credentials=credentials)
+    logger.info("Google Sheets service created successfully")
+    
+    result = service.spreadsheets().values().get(
+        spreadsheetId=sheet_id,
+        range='A1:D1000'
+    ).execute()
+    
+    values = result.get('values', [])
+    logger.info(f"Retrieved {len(values)} rows from sheet")
+    
+    if not values:
+        return []
+    
+    clubs = []
+    for i, row in enumerate(values):
+        logger.info(f"Processing row {i}: {row}")
+        
+        if i == 0:
+            continue
+            
+        while len(row) < 4:
+            row.append("")
+        
+        if row[0] and row[0].strip():
+            club = {
+                "name": row[0].strip(),
+                "description": row[1].strip() if row[1] else "No description available",
+                "form_link": row[2].strip() if row[2] else "#",
+                "leader_email": row[3].strip() if row[3] else ""
+            }
+            clubs.append(club)
+            logger.info(f"Added club: {club['name']}")
+    
+    logger.info(f"Returning {len(clubs)} clubs")
+    return clubs
+
+def load_clubs():
+    """Return clubs from memory when possible; refresh from Sheets every 2 minutes."""
+    now = time.time()
+    cached = _clubs_cache["data"]
+    if cached is not None and now < _clubs_cache["expires_at"]:
+        logger.info("Returning cached club list")
+        return cached
+    
+    with _clubs_lock:
+        now = time.time()
+        cached = _clubs_cache["data"]
+        if cached is not None and now < _clubs_cache["expires_at"]:
+            logger.info("Returning cached club list")
+            return cached
+        try:
+            clubs = fetch_clubs_from_sheet()
+            _clubs_cache["data"] = clubs
+            _clubs_cache["expires_at"] = time.time() + CLUBS_CACHE_TTL_SECONDS
+            return clubs
+        except Exception as e:
+            if _clubs_cache["data"] is not None:
+                logger.warning(f"Sheets fetch failed; serving stale club list: {e}")
+                return _clubs_cache["data"]
+            raise
+
 @app.get("/clubs")
 async def get_clubs():
     """Get all clubs from Google Sheet with comprehensive error handling"""
     try:
-        # Get environment variables
-        credentials_json = os.getenv('GOOGLE_CREDENTIALS_JSON')
-        sheet_id = os.getenv('GOOGLE_SHEET_ID')
-        
-        logger.info(f"Sheet ID: {sheet_id}")
-        logger.info(f"Credentials present: {bool(credentials_json)}")
-        
-        if not credentials_json:
-            raise HTTPException(status_code=500, detail="GOOGLE_CREDENTIALS_JSON not found")
-        if not sheet_id:
-            raise HTTPException(status_code=500, detail="GOOGLE_SHEET_ID not found")
-        
-        # Parse credentials with multiple fallback methods
-        credentials_info = clean_json_string(credentials_json)
-        if not credentials_info:
-            raise HTTPException(status_code=500, detail="Failed to parse Google credentials JSON")
-        
-        logger.info(f"Credentials parsed successfully. Project: {credentials_info.get('project_id', 'unknown')}")
-        
-        # Create credentials with read permissions for clubs directory
-        credentials = service_account.Credentials.from_service_account_info(
-            credentials_info, 
-            scopes=['https://www.googleapis.com/auth/spreadsheets.readonly']
+        clubs = load_clubs()
+        return JSONResponse(
+            content=clubs,
+            headers={
+                "Cache-Control": "public, max-age=60, s-maxage=120, stale-while-revalidate=600"
+            },
         )
-        
-        # Build service
-        service = build('sheets', 'v4', credentials=credentials)
-        logger.info("Google Sheets service created successfully")
-        
-        # Get data from sheet
-        result = service.spreadsheets().values().get(
-            spreadsheetId=sheet_id,
-            range='A1:D1000'  # Expanded range to include leader email column
-        ).execute()
-        
-        values = result.get('values', [])
-        logger.info(f"Retrieved {len(values)} rows from sheet")
-        
-        if not values:
-            return []
-        
-        clubs = []
-        for i, row in enumerate(values):
-            logger.info(f"Processing row {i}: {row}")
-            
-            # Skip header row
-            if i == 0:
-                continue
-                
-            # Ensure we have at least 4 columns, pad with empty strings if needed
-            while len(row) < 4:
-                row.append("")
-            
-            # Only add if we have a club name
-            if row[0] and row[0].strip():
-                club = {
-                    "name": row[0].strip(),
-                    "description": row[1].strip() if row[1] else "No description available",
-                    "form_link": row[2].strip() if row[2] else "#",
-                    "leader_email": row[3].strip() if row[3] else ""
-                }
-                clubs.append(club)
-                logger.info(f"Added club: {club['name']}")
-        
-        logger.info(f"Returning {len(clubs)} clubs")
-        return clubs
-        
     except HttpError as e:
         logger.error(f"Google Sheets API error: {e}")
         raise HTTPException(status_code=500, detail=f"Google Sheets API error: {str(e)}")
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Unexpected error: {e}")
         raise HTTPException(status_code=500, detail=f"Error: {str(e)}")
@@ -246,7 +282,7 @@ async def join_club(request: JoinClubRequest):
     """Handle club join requests and send notifications to club leaders"""
     try:
         # First, get all clubs to find the club leader email
-        clubs = await get_clubs()
+        clubs = load_clubs()
         
         # Find the specific club
         target_club = None

@@ -8,6 +8,13 @@
   ],
   "routes": [
     {
+      "src": "/clubs",
+      "dest": "api/index.py",
+      "headers": {
+        "Cache-Control": "public, s-maxage=120, stale-while-revalidate=600"
+      }
+    },
+    {
       "src": "/api/(.*)",
       "dest": "api/index.py"
     },
