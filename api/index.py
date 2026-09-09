@@ -240,23 +240,42 @@ def enqueue_join(club_name, first_name, last_name, user_email):
     # LPUSH returns the new list length; None means the write did not land.
     return bool(result) and result[0] is not None
 
-def maybe_flush_in_background():
-    """Paste queued signups without slowing the request that triggered it."""
+def maybe_flush_in_background(force=False):
+    """Ask a separate Vercel request to paste — so Join can finish without killing the paste job."""
     if not redis_enabled():
         return
+
     def _run():
         try:
-            flush_join_queue(force=False)
+            host = (
+                os.getenv("SFHS_PUBLIC_URL")
+                or os.getenv("VERCEL_PROJECT_PRODUCTION_URL")
+                or os.getenv("VERCEL_URL")
+                or "sfhsclubs.vercel.app"
+            )
+            if not host.startswith("http"):
+                host = "https://" + host
+            url = host.rstrip("/") + "/flush-joins"
+            req = urllib.request.Request(
+                url,
+                data=b"{}",
+                headers={"Content-Type": "application/json", "User-Agent": "sfhs-flush-trigger/1.0"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                resp.read()
         except Exception as e:
-            logger.warning(f"Background join flush failed: {e}")
+            logger.warning(f"Background join flush trigger failed: {e}")
+
     threading.Thread(target=_run, daemon=True).start()
 
 def flush_join_queue(force=False):
-    """Write queued signups to Sheets in batches so a fair can hit 1500 / 15 min."""
+    """Write queued signups to Sheets. Never drop Redis rows until Sheets accepts them."""
     if not redis_enabled():
         return {"flushed": False, "reason": "redis_not_configured"}
 
-    lock = redis_call([["SET", JOIN_LOCK_KEY, "1", "EX", "45", "NX"]])
+    # Long lock: writing many club tabs can take a while.
+    lock = redis_call([["SET", JOIN_LOCK_KEY, "1", "EX", "120", "NX"]])
     if not lock or lock[0] is None:
         return {"flushed": False, "reason": "lock_busy"}
 
@@ -279,69 +298,74 @@ def flush_join_queue(force=False):
         if queue_len == 0 or not due:
             return {"flushed": False, "reason": "not_due", "queued": queue_len}
 
-        popped = redis_call([
+        # Peek only — do NOT remove from Redis until Sheets writes succeed.
+        peeked = redis_call([
             ["LRANGE", JOIN_QUEUE_KEY, 0, JOIN_FLUSH_MAX_ITEMS - 1],
-            ["LTRIM", JOIN_QUEUE_KEY, JOIN_FLUSH_MAX_ITEMS, -1],
-            ["SET", JOIN_FLUSH_AT_KEY, str(now)],
         ])
-        if not popped or not popped[0]:
+        if not peeked or not peeked[0]:
             return {"flushed": False, "reason": "empty", "queued": 0}
 
+        raw_batch = peeked[0]
+        batch_len = len(raw_batch)
         items = []
-        for raw in popped[0]:
+        for raw in raw_batch:
             try:
                 items.append(json.loads(raw))
             except Exception:
                 logger.warning(f"Skipping bad queue item: {raw}")
+                # Keep a placeholder so batch_len still matches what we trim later.
+                items.append(None)
 
         service = get_sheets_service()
         tab_names = load_join_tab_names(service)
         grouped = {}
         unmatched = []
         for item in items:
+            if item is None:
+                continue
             tab_name = resolve_join_tab(item.get("club_name", ""), tab_names)
             if not tab_name:
                 unmatched.append(item)
                 continue
-            grouped.setdefault(tab_name, []).append([
-                item.get("first_name", ""),
-                item.get("last_name", ""),
-                item.get("user_email", ""),
-            ])
+            grouped.setdefault(tab_name, []).append(item)
 
         written = 0
         leftover = []
-        for i, (tab_name, rows) in enumerate(grouped.items()):
+        for i, (tab_name, tab_items) in enumerate(grouped.items()):
             if i >= JOIN_FLUSH_MAX_TABS:
-                leftover.extend(
-                    {
-                        "club_name": tab_name,
-                        "first_name": row[0],
-                        "last_name": row[1],
-                        "user_email": row[2],
-                    }
-                    for row in rows
-                )
+                leftover.extend(tab_items)
                 continue
+            rows = [
+                [
+                    item.get("first_name", ""),
+                    item.get("last_name", ""),
+                    item.get("user_email", ""),
+                ]
+                for item in tab_items
+            ]
             if append_join_rows(service, tab_name, rows):
-                written += len(rows)
-                logger.info(f"Flushed {len(rows)} signups to '{tab_name}'")
+                written += len(tab_items)
+                logger.info(f"Flushed {len(tab_items)} signups to '{tab_name}'")
             else:
-                leftover.extend(
-                    {
-                        "club_name": tab_name,
-                        "first_name": row[0],
-                        "last_name": row[1],
-                        "user_email": row[2],
-                    }
-                    for row in rows
-                )
+                leftover.extend(tab_items)
 
         leftover.extend(unmatched)
+
+        # Only now drop the peeked batch; put failures back so they retry.
+        commands = [
+            ["LTRIM", JOIN_QUEUE_KEY, batch_len, -1],
+            ["SET", JOIN_FLUSH_AT_KEY, str(now)],
+        ]
         if leftover:
-            redis_call([
+            commands.append(
                 ["LPUSH", JOIN_QUEUE_KEY, *[json.dumps(item) for item in leftover]]
-            ])
+            )
+        trim_result = redis_call(commands)
+        if trim_result is None:
+            logger.error(
+                "Sheets write finished but Redis trim/requeue failed; "
+                "signups may duplicate on retry, but should not be lost from the sheet."
+            )
 
         return {
             "flushed": True,
