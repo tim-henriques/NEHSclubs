@@ -60,7 +60,8 @@ JOIN_QUEUE_KEY = "sfhs:joins"
 JOIN_LOCK_KEY = "sfhs:join-lock"
 JOIN_FLUSH_AT_KEY = "sfhs:join-flushed-at"
 # Flush often and across many club tabs so a big queue catches up quickly.
-JOIN_FLUSH_INTERVAL_SECONDS = 3
+# No Vercel cron needed on Hobby — traffic triggers background pastes.
+JOIN_FLUSH_INTERVAL_SECONDS = 1
 JOIN_FLUSH_MAX_ITEMS = 500
 JOIN_FLUSH_MAX_TABS = 100
 
@@ -240,13 +241,13 @@ def enqueue_join(club_name, first_name, last_name, user_email):
     # LPUSH returns the new list length; None means the write did not land.
     return bool(result) and result[0] is not None
 
-def maybe_flush_in_background():
+def maybe_flush_in_background(force=False):
     """Paste queued signups without slowing the request that triggered it."""
     if not redis_enabled():
         return
     def _run():
         try:
-            flush_join_queue(force=False)
+            flush_join_queue(force=force)
         except Exception as e:
             logger.warning(f"Background join flush failed: {e}")
     threading.Thread(target=_run, daemon=True).start()
@@ -489,7 +490,8 @@ async def join_club(request: JoinClubRequest):
                 request.last_name,
                 request.user_email,
             ):
-                maybe_flush_in_background()
+                # Paste in the background as soon as possible (does not delay Joined).
+                maybe_flush_in_background(force=True)
                 return {
                     "success": True,
                     "queued": True,
@@ -550,6 +552,7 @@ async def flush_joins():
 
 @app.get("/", response_class=HTMLResponse)
 async def home():
+    maybe_flush_in_background(force=False)
     return HTMLResponse(content="""
 <!DOCTYPE html>
 <html lang="en">
