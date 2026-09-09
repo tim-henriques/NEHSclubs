@@ -22,5 +22,11 @@
       "src": "/(.*)",
       "dest": "api/index.py"
     }
+  ],
+  "crons": [
+    {
+      "path": "/flush-joins",
+      "schedule": "* * * * *"
+    }
   ]
 }

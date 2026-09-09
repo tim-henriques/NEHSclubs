@@ -59,9 +59,10 @@ _join_tabs_lock = threading.Lock()
 JOIN_QUEUE_KEY = "sfhs:joins"
 JOIN_LOCK_KEY = "sfhs:join-lock"
 JOIN_FLUSH_AT_KEY = "sfhs:join-flushed-at"
-JOIN_FLUSH_INTERVAL_SECONDS = 8
-JOIN_FLUSH_MAX_ITEMS = 250
-JOIN_FLUSH_MAX_TABS = 8
+# Flush often and across many club tabs so a big queue catches up quickly.
+JOIN_FLUSH_INTERVAL_SECONDS = 3
+JOIN_FLUSH_MAX_ITEMS = 500
+JOIN_FLUSH_MAX_TABS = 100
 
 def clean_json_string(json_str):
     """Clean and parse JSON string with multiple fallback methods"""
@@ -225,6 +226,7 @@ def redis_call(commands):
         return None
 
 def enqueue_join(club_name, first_name, last_name, user_email):
+    """Persist signup in Redis. Returns True only after Upstash confirms LPUSH."""
     payload = json.dumps({
         "club_name": club_name,
         "first_name": first_name,
@@ -235,14 +237,26 @@ def enqueue_join(club_name, first_name, last_name, user_email):
         ["LPUSH", JOIN_QUEUE_KEY, payload],
         ["LLEN", JOIN_QUEUE_KEY],
     ])
-    return result is not None
+    # LPUSH returns the new list length; None means the write did not land.
+    return bool(result) and result[0] is not None
 
-def flush_join_queue():
+def maybe_flush_in_background():
+    """Paste queued signups without slowing the request that triggered it."""
+    if not redis_enabled():
+        return
+    def _run():
+        try:
+            flush_join_queue(force=False)
+        except Exception as e:
+            logger.warning(f"Background join flush failed: {e}")
+    threading.Thread(target=_run, daemon=True).start()
+
+def flush_join_queue(force=False):
     """Write queued signups to Sheets in batches so a fair can hit 1500 / 15 min."""
     if not redis_enabled():
         return {"flushed": False, "reason": "redis_not_configured"}
 
-    lock = redis_call([["SET", JOIN_LOCK_KEY, "1", "EX", "15", "NX"]])
+    lock = redis_call([["SET", JOIN_LOCK_KEY, "1", "EX", "45", "NX"]])
     if not lock or lock[0] is None:
         return {"flushed": False, "reason": "lock_busy"}
 
@@ -257,7 +271,11 @@ def flush_join_queue():
         last_flush = float(meta[0] or 0)
         queue_len = int(meta[1] or 0)
         now = time.time()
-        due = (now - last_flush) >= JOIN_FLUSH_INTERVAL_SECONDS or queue_len >= JOIN_FLUSH_MAX_ITEMS
+        due = (
+            force
+            or (now - last_flush) >= JOIN_FLUSH_INTERVAL_SECONDS
+            or queue_len >= JOIN_FLUSH_MAX_ITEMS
+        )
         if queue_len == 0 or not due:
             return {"flushed": False, "reason": "not_due", "queued": queue_len}
 
@@ -425,6 +443,8 @@ async def get_clubs():
     """Get all clubs from Google Sheet with comprehensive error handling"""
     try:
         clubs = load_clubs()
+        # Browsing traffic keeps draining the join queue to Sheets.
+        maybe_flush_in_background()
         return JSONResponse(
             content=clubs,
             headers={
@@ -460,20 +480,25 @@ async def join_club(request: JoinClubRequest):
         if not target_club.get('leader_email'):
             raise HTTPException(status_code=400, detail="Club leader email not configured")
         
-        if redis_enabled() and enqueue_join(
-            target_club['name'],
-            request.first_name,
-            request.last_name,
-            request.user_email,
-        ):
-            try:
-                flush_join_queue()
-            except Exception as e:
-                logger.warning(f"Join queued but flush deferred: {e}")
-            return {
-                "success": True,
-                "message": f"Successfully joined {target_club['name']}! Your information has been recorded."
-            }
+        # "Joined" only after Redis confirms the signup is saved. Sheet paste
+        # happens in the background so this stays fast during a fair rush.
+        if redis_enabled():
+            if enqueue_join(
+                target_club['name'],
+                request.first_name,
+                request.last_name,
+                request.user_email,
+            ):
+                maybe_flush_in_background()
+                return {
+                    "success": True,
+                    "queued": True,
+                    "message": f"Successfully joined {target_club['name']}! Your information has been saved."
+                }
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to save your registration. Please try again.",
+            )
 
         success = add_student_to_club_sheet(
             target_club['name'], 
@@ -484,7 +509,8 @@ async def join_club(request: JoinClubRequest):
         
         if success:
             return {
-                "success": True, 
+                "success": True,
+                "queued": False,
                 "message": f"Successfully joined {target_club['name']}! Your information has been recorded."
             }
         else:
@@ -513,11 +539,11 @@ async def debug_info():
         "join_queue_enabled": redis_enabled(),
     }
 
-@app.post("/flush-joins")
+@app.api_route("/flush-joins", methods=["GET", "POST"])
 async def flush_joins():
-    """Flush queued signups to Google Sheets (safe to call repeatedly)."""
+    """Flush queued signups to Google Sheets (safe to call repeatedly / via cron)."""
     try:
-        return flush_join_queue()
+        return flush_join_queue(force=True)
     except Exception as e:
         logger.error(f"flush-joins failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
